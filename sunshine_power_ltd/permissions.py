@@ -127,6 +127,17 @@ def is_customer_restricted(user: str | None = None) -> bool:
 	return "Salesman" in roles
 
 
+def get_assigned_customers(user: str | None = None) -> list[str]:
+	"""Names of the Customers assigned to `user` via custom_assigned_for."""
+	if not user:
+		user = frappe.session.user
+	return frappe.get_all(
+		"Customer",
+		filters={"custom_assigned_for": user},
+		pluck="name",
+	)
+
+
 def get_customer_permission_query_conditions(user: str | None = None) -> str:
 	if not user:
 		user = frappe.session.user

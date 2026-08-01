@@ -358,31 +358,19 @@ frappe.pages["dealer-ledger"].on_page_load = function (wrapper) {
 	}
 	function esc(v) { return frappe.utils.escape_html(String(v ?? "")); }
 
-	function render_summary(rows) {
-		const T = (rows || []).reduce(
-			(a, r) => {
-				a.sales   += r.total_selling_price || 0;
-				a.comm    += r.total_commission    || 0;
-				a.dep     += r.deposit_amount      || 0;
-				a.charge  += r.bank_charge         || 0;
-				a.bal     += r.balance_tk          || 0;
-				if (can_view_purchase_price) {
-					a.purchase += r.total_purchase_price || 0;
-				}
-				return a;
-			},
-			{ sales: 0, comm: 0, dep: 0, charge: 0, bal: 0, purchase: 0 }
-		);
+	function render_summary(totals, opening_balance, closing_balance) {
+		const T = totals || {};
 
 		const cards = [
-			{ lbl: "Total Sales",    val: fmt_cur(T.sales) },
-			{ lbl: "Total Comm.",    val: fmt_cur(T.comm) },
-			{ lbl: "Total Deposit",  val: fmt_cur(T.dep) },
-			{ lbl: "Bank Charge",    val: fmt_cur(T.charge) },
+			{ lbl: "Opening Balance", val: fmt_cur(opening_balance) },
+			{ lbl: "Total Sales",    val: fmt_cur(T.total_selling_price) },
+			{ lbl: "Total Comm.",    val: fmt_cur(T.total_commission) },
+			{ lbl: "Total Deposit",  val: fmt_cur(T.deposit_amount) },
+			{ lbl: "Bank Charge",    val: fmt_cur(T.bank_charge) },
 			...(can_view_purchase_price
-				? [{ lbl: "Purchase Price", val: fmt_cur(T.purchase) }]
+				? [{ lbl: "Purchase Price", val: fmt_cur(T.total_purchase_price) }]
 				: []),
-			{ lbl: "Balance TK",     val: fmt_cur(T.bal), accent: true },
+			{ lbl: "Closing Balance", val: fmt_cur(closing_balance), accent: true },
 		];
 
 		$w.find(".dl-summary-row").html(
@@ -663,7 +651,7 @@ frappe.pages["dealer-ledger"].on_page_load = function (wrapper) {
 			const result = res.message || { data: [], total_count: 0 };
 			total_count = result.total_count || 0;
 			
-			render_summary(result.data);
+			render_summary(result.totals, result.opening_balance, result.closing_balance);
 			render_table(result.data);
 			update_pagination();
 		} catch (err) {

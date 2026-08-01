@@ -488,6 +488,27 @@ def _format_payment_for_pdf(payment):
 	}
 
 
+def _numeric_totals(rows):
+	totals = {
+		"total_selling_price": 0.0,
+		"total_commission": 0.0,
+		"total_purchase_price": 0.0,
+		"deposit_amount": 0.0,
+		"bank_charge": 0.0,
+		"net_deposit": 0.0,
+		"balance_tk": 0.0,
+	}
+	for row in rows:
+		totals["total_selling_price"] += _flt(row.get("total_selling_price"))
+		totals["total_commission"] += _flt(row.get("total_commission"))
+		totals["total_purchase_price"] += _flt(row.get("total_purchase_price"))
+		totals["deposit_amount"] += _flt(row.get("deposit_amount"))
+		totals["bank_charge"] += _flt(row.get("bank_charge"))
+		totals["net_deposit"] += _flt(row.get("net_deposit"))
+		totals["balance_tk"] += _flt(row.get("balance_tk"))
+	return totals
+
+
 def _summarize_rows(rows):
 	totals = {"sales": 0, "commission": 0, "deposit": 0, "charge": 0, "net_deposit": 0, "balance": 0}
 	for row in rows:
@@ -583,7 +604,7 @@ def get_dealer_ledger(
 	start=0,
 	limit=20,
 ):
-	rows, total_count, _resolved = _fetch_dealer_ledger_rows(
+	rows, total_count, resolved_sales_user = _fetch_dealer_ledger_rows(
 		customer=customer,
 		from_date=from_date,
 		to_date=to_date,
@@ -591,7 +612,32 @@ def get_dealer_ledger(
 		start=start,
 		limit=limit,
 	)
-	return {"data": rows, "total_count": total_count}
+
+	# Summary totals must reflect the whole filtered ledger, not just the current
+	# page, so re-fetch unpaginated when the page doesn't already hold everything.
+	if total_count and total_count > len(rows):
+		all_rows, _, _ = _fetch_dealer_ledger_rows(
+			customer=customer,
+			from_date=from_date,
+			to_date=to_date,
+			sales_user=sales_user,
+			start=0,
+			limit=None,
+		)
+	else:
+		all_rows = rows
+
+	totals = _numeric_totals(all_rows)
+	opening_balance = _compute_opening_balance(customer, from_date, resolved_sales_user)
+	closing_balance = opening_balance + totals["balance_tk"]
+
+	return {
+		"data": rows,
+		"total_count": total_count,
+		"totals": totals,
+		"opening_balance": opening_balance,
+		"closing_balance": closing_balance,
+	}
 
 
 @frappe.whitelist()

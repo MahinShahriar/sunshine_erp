@@ -195,9 +195,9 @@ doc_events = {
 # Overriding Methods
 # ------------------------------
 #
-# override_whitelisted_methods = {
-# 	"frappe.desk.doctype.event.event.get_events": "sunshine_power_ltd.event.get_events"
-# }
+override_whitelisted_methods = {
+	"frappe.desk.query_report.run": "sunshine_power_ltd.report_overrides.run",
+}
 #
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,
