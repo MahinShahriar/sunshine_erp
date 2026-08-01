@@ -488,6 +488,24 @@ def _format_payment_for_pdf(payment):
 	}
 
 
+def _attach_running_balance(rows_desc, opening_balance):
+	"""Attach a per-row running (cumulative) opening/closing balance.
+
+	rows_desc must be the full matching set for the filters, ordered newest-first
+	(as returned by _fetch_dealer_ledger_rows). Walking it in reverse gives
+	chronological order, so the running balance can be accumulated starting from
+	the period's opening_balance. Mutates the row dicts in place and returns them.
+	"""
+	cumulative = _flt(opening_balance)
+	for row in reversed(rows_desc):
+		row["opening_balance"] = cumulative
+		cumulative += _flt(row.get("balance_tk"))
+		row["closing_balance"] = cumulative
+		row["opening_balance_display"] = _money(row["opening_balance"])
+		row["closing_balance_display"] = _money(row["closing_balance"])
+	return rows_desc
+
+
 def _numeric_totals(rows):
 	totals = {
 		"total_selling_price": 0.0,
@@ -631,6 +649,23 @@ def get_dealer_ledger(
 	opening_balance = _compute_opening_balance(customer, from_date, resolved_sales_user)
 	closing_balance = opening_balance + totals["balance_tk"]
 
+	# Running balance depends on each row's position across the whole filtered
+	# ledger, so compute it over all_rows, then copy the values onto the
+	# (possibly separately-fetched) paginated page by matching invoice_name.
+	_attach_running_balance(all_rows, opening_balance)
+	if all_rows is not rows:
+		running_by_name = {
+			r["invoice_name"]: {
+				"opening_balance": r["opening_balance"],
+				"closing_balance": r["closing_balance"],
+				"opening_balance_display": r["opening_balance_display"],
+				"closing_balance_display": r["closing_balance_display"],
+			}
+			for r in all_rows
+		}
+		for row in rows:
+			row.update(running_by_name.get(row["invoice_name"], {}))
+
 	return {
 		"data": rows,
 		"total_count": total_count,
@@ -668,9 +703,11 @@ def download_dealer_ledger_pdf(
 
 	company = frappe.db.get_default("company") or frappe.get_all("Company", limit=1, pluck="name")[0]
 
-	opening_balance = _compute_opening_balance(customer, from_date, sales_user)
+	opening_balance = _compute_opening_balance(customer, from_date, resolved_sales_user)
 	period_balance = sum(_flt(r.get("balance_tk")) for r in rows)
 	closing_balance = opening_balance + period_balance
+
+	_attach_running_balance(rows, opening_balance)
 
 	context = {
 		"title": _("Dealer / Customer Ledger"),

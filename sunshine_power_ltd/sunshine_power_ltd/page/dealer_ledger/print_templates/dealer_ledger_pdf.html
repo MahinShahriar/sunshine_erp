@@ -282,6 +282,7 @@
 		<thead>
 			<tr>
 				<th class="center">Sl</th>
+				<th class="num">Opening</th>
 				<th>Date</th>
 				<th>Type</th>
 				<th>Reference</th>
@@ -301,6 +302,7 @@
 			{% for row in rows %}
 			<tr class="{% if row.entry_type == "payment" %}row-payment{% endif %}">
 				<td class="center">{{ row.entry_sl }}</td>
+				<td class="num {% if row.opening_balance < 0 %}neg{% endif %}">{{ row.opening_balance_display }}</td>
 				<td>{{ row.date_display }}</td>
 				<td class="type-cell">{% if row.entry_type == "payment" %}Advance Payment{% else %}Invoice{% endif %}</td>
 				<td>{{ row.invoice_name }}</td>
@@ -318,7 +320,7 @@
 			{% if row['items'] %}
 			<tr class="items-row">
 				<td></td>
-				<td colspan="13" class="items-cell">
+				<td colspan="14" class="items-cell">
 					<div class="items-caption">Sales Items Breakdown</div>
 					<table class="items-tbl">
 						<thead>
@@ -353,7 +355,7 @@
 		</tbody>
 		<tfoot>
 			<tr>
-				<td class="label" colspan="8">Grand Total</td>
+				<td class="label" colspan="9">Grand Total</td>
 				<td class="num">{{ totals.sales }}</td>
 				<td class="num">{{ totals.commission }}</td>
 				<td></td>

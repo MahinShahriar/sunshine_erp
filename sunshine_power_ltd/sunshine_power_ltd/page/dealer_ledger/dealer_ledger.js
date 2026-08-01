@@ -476,6 +476,7 @@ frappe.pages["dealer-ledger"].on_page_load = function (wrapper) {
 						${expandIcon} <span style="font-weight:600;">${r.entry_sl}</span>
 					</div>
 				</td>
+				<td class="num">${esc(fmt_cur(r.opening_balance))}</td>
 				<td style="white-space:nowrap; font-weight:600;">${esc(r.showroom_name || r.customer)}</td>
 				<td style="white-space:nowrap;">${esc(r.date ? frappe.datetime.str_to_user(r.date) : "")}</td>
 				<td>${esc(r.transport_name)}</td>
@@ -497,7 +498,7 @@ frappe.pages["dealer-ledger"].on_page_load = function (wrapper) {
 				<td class="num">${esc(fmt_cur(r.balance_tk))}</td>
 			</tr>
 			<tr class="child-row" id="child-${esc(r.invoice_name)}" style="display: none;">
-				<td colspan="${can_view_purchase_price ? 17 : 16}">
+				<td colspan="${can_view_purchase_price ? 18 : 17}">
 					<div class="child-container">
 						<div class="dl-child-grid">
 							${items_html}
@@ -514,13 +515,14 @@ frappe.pages["dealer-ledger"].on_page_load = function (wrapper) {
 		<table class="dl-tbl">
 			<thead>
 				<tr class="dl-group-row">
-					<th colspan="5">Common</th>
+					<th colspan="6">Common</th>
 					<th colspan="${sales_colspan}">Sales Totals</th>
 					<th colspan="4">Deposit Totals</th>
 					<th colspan="1">Balance</th>
 				</tr>
 				<tr>
 					<th class="col-sl">Sl#</th>
+					<th class="num">Opening Balance</th>
 					<th>Dealer / Showroom</th>
 					<th>Date</th>
 					<th>Transport Name</th>
