@@ -90,11 +90,21 @@ def _build_filter_conditions(customer=None, from_date=None, to_date=None, sales_
 	return conditions, values, sales_user
 
 
-def _build_payment_conditions(customer=None, from_date=None, to_date=None):
+def _get_assigned_customers(sales_user):
+	"""Customers whose Customer.custom_assigned_for points at this sales user."""
+	return frappe.get_all(
+		"Customer", filters={"custom_assigned_for": sales_user}, pluck="name"
+	)
+
+
+def _build_payment_conditions(customer=None, from_date=None, to_date=None, sales_user=None):
 	"""Conditions for standalone / advance customer receipts (Payment Entry).
 
 	These are receipts from customers with an unallocated (advance) portion,
-	i.e. money received that is not tied to a Sales Invoice.
+	i.e. money received that is not tied to a Sales Invoice. Payment Entry has
+	no direct sales-user field, so when the view is restricted to a single
+	sales user, attribute receipts via the customer's assigned salesman
+	(Customer.custom_assigned_for) instead of dropping them entirely.
 	"""
 	conditions = [
 		"docstatus = 1",
@@ -107,6 +117,13 @@ def _build_payment_conditions(customer=None, from_date=None, to_date=None):
 	if customer:
 		conditions.append("party = %s")
 		values.append(customer)
+	elif sales_user:
+		assigned_customers = _get_assigned_customers(sales_user)
+		if not assigned_customers:
+			conditions.append("1=0")
+		else:
+			conditions.append("party in %s")
+			values.append(tuple(assigned_customers))
 	if from_date:
 		conditions.append("posting_date >= %s")
 		values.append(from_date)
@@ -124,44 +141,37 @@ def _fetch_dealer_ledger_rows(customer=None, from_date=None, to_date=None, sales
 	can_view_purchase_price = _can_view_purchase_price()
 	inv_where = " AND ".join(conditions)
 
-	# Advance (unallocated) customer receipts have no sales-user attribution, so
-	# they are only shown when the view is not restricted to a single sales user.
-	include_advances = resolved_sales_user is None
-	pay_conditions, pay_values = _build_payment_conditions(customer, from_date, to_date)
+	# Advance (unallocated) customer receipts have no direct sales-user field;
+	# when restricted to a single sales user they are attributed via the
+	# customer's assigned salesman (Customer.custom_assigned_for) instead.
+	pay_conditions, pay_values = _build_payment_conditions(
+		customer, from_date, to_date, resolved_sales_user
+	)
 	pay_where = " AND ".join(pay_conditions)
 
 	total_count = frappe.db.sql(
 		f"SELECT count(*) FROM `tabSales Invoice` WHERE {inv_where}", tuple(values)
 	)[0][0]
-	if include_advances:
-		total_count += frappe.db.sql(
-			f"SELECT count(*) FROM `tabPayment Entry` WHERE {pay_where}", tuple(pay_values)
-		)[0][0]
+	total_count += frappe.db.sql(
+		f"SELECT count(*) FROM `tabPayment Entry` WHERE {pay_where}", tuple(pay_values)
+	)[0][0]
 
 	if total_count == 0:
 		return [], 0, resolved_sales_user
 
 	# Unified, chronologically-ordered index of ledger entries (invoices + advances)
 	# so pagination spans both sources correctly.
-	if include_advances:
-		index_query = f"""
-			SELECT entry_type, name, sort_date FROM (
-				SELECT 'invoice' AS entry_type, name AS name, posting_date AS sort_date
-				FROM `tabSales Invoice` WHERE {inv_where}
-				UNION ALL
-				SELECT 'payment' AS entry_type, name AS name, posting_date AS sort_date
-				FROM `tabPayment Entry` WHERE {pay_where}
-			) AS ledger
-			ORDER BY sort_date DESC, name DESC
-		"""
-		index_values = list(values) + list(pay_values)
-	else:
-		index_query = f"""
+	index_query = f"""
+		SELECT entry_type, name, sort_date FROM (
 			SELECT 'invoice' AS entry_type, name AS name, posting_date AS sort_date
 			FROM `tabSales Invoice` WHERE {inv_where}
-			ORDER BY sort_date DESC, name DESC
-		"""
-		index_values = list(values)
+			UNION ALL
+			SELECT 'payment' AS entry_type, name AS name, posting_date AS sort_date
+			FROM `tabPayment Entry` WHERE {pay_where}
+		) AS ledger
+		ORDER BY sort_date DESC, name DESC
+	"""
+	index_values = list(values) + list(pay_values)
 
 	if limit is not None:
 		index_query += " LIMIT %s OFFSET %s"
@@ -550,9 +560,13 @@ def _customer_opening_balance_total(customer=None, sales_user=None):
 	if customer:
 		return _flt(frappe.db.get_value("Customer", customer, "custom_opening_balance"))
 	if sales_user:
-		# Not attributable to a single sales user; only roll it into the
-		# unrestricted, all-dealers ledger.
-		return 0.0
+		# Roll up opening balances of only the customers assigned to this
+		# sales user (Customer.custom_assigned_for).
+		total = frappe.db.sql(
+			"SELECT COALESCE(SUM(custom_opening_balance), 0) FROM `tabCustomer` WHERE custom_assigned_for = %s",
+			(sales_user,),
+		)[0][0]
+		return _flt(total)
 	total = frappe.db.sql("SELECT COALESCE(SUM(custom_opening_balance), 0) FROM `tabCustomer`")[0][0]
 	return _flt(total)
 
@@ -576,13 +590,11 @@ def _compute_opening_balance(customer=None, from_date=None, sales_user=None):
 		f"SELECT name FROM `tabSales Invoice` WHERE {inv_where}", tuple(values), pluck=True
 	)
 
-	advance_names = []
-	if resolved_sales_user is None:
-		pay_conditions, pay_values = _build_payment_conditions(customer, None, before)
-		pay_where = " AND ".join(pay_conditions)
-		advance_names = frappe.db.sql(
-			f"SELECT name FROM `tabPayment Entry` WHERE {pay_where}", tuple(pay_values), pluck=True
-		)
+	pay_conditions, pay_values = _build_payment_conditions(customer, None, before, resolved_sales_user)
+	pay_where = " AND ".join(pay_conditions)
+	advance_names = frappe.db.sql(
+		f"SELECT name FROM `tabPayment Entry` WHERE {pay_where}", tuple(pay_values), pluck=True
+	)
 
 	if not invoice_names and not advance_names:
 		return opening
