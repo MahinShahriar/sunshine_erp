@@ -539,12 +539,33 @@ def _summarize_rows(rows):
 	return {key: _money(val) for key, val in totals.items()}
 
 
-def _compute_opening_balance(customer=None, from_date=None, sales_user=None):
-	"""Outstanding balance carried forward from every ledger entry strictly before
-	from_date, using the same filters and the same balance_tk definition as the
-	period rows. Returns 0 when no from_date is set."""
-	if not from_date:
+def _customer_opening_balance_total(customer=None, sales_user=None):
+	"""Manually-entered Customer opening balance (posted via the auto-generated
+	"Opening Entry" Journal Entry in overrides.customer_create_opening_entry).
+
+	This predates any Sales Invoice / Payment Entry history for the customer, so
+	it is never picked up by the invoice/payment based ledger rows and must be
+	added on top of them explicitly.
+	"""
+	if customer:
+		return _flt(frappe.db.get_value("Customer", customer, "custom_opening_balance"))
+	if sales_user:
+		# Not attributable to a single sales user; only roll it into the
+		# unrestricted, all-dealers ledger.
 		return 0.0
+	total = frappe.db.sql("SELECT COALESCE(SUM(custom_opening_balance), 0) FROM `tabCustomer`")[0][0]
+	return _flt(total)
+
+
+def _compute_opening_balance(customer=None, from_date=None, sales_user=None):
+	"""Outstanding balance carried forward before from_date: the customer's own
+	manually-entered opening balance, plus every ledger entry strictly before
+	from_date, using the same filters and the same balance_tk definition as the
+	period rows."""
+	opening = _customer_opening_balance_total(customer, sales_user)
+
+	if not from_date:
+		return opening
 
 	before = add_days(getdate(from_date), -1)
 	conditions, values, resolved_sales_user = _build_filter_conditions(
@@ -564,13 +585,13 @@ def _compute_opening_balance(customer=None, from_date=None, sales_user=None):
 		)
 
 	if not invoice_names and not advance_names:
-		return 0.0
+		return opening
 
 	can_view_purchase_price = _can_view_purchase_price()
 	invoice_rows = _build_invoice_rows(invoice_names, can_view_purchase_price)
 	advance_rows = _build_advance_rows(advance_names, can_view_purchase_price)
 
-	opening = sum(_flt(r.get("balance_tk")) for r in invoice_rows.values())
+	opening += sum(_flt(r.get("balance_tk")) for r in invoice_rows.values())
 	opening += sum(_flt(r.get("balance_tk")) for r in advance_rows.values())
 	return opening
 
