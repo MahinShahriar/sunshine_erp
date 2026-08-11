@@ -11,7 +11,9 @@ from erpnext.accounts.test.accounts_mixin import AccountsTestMixin
 from erpnext.tests.utils import ERPNextTestSuite
 
 from sunshine_power_ltd.sunshine_power_ltd.report.profit_and_loss_analysis.profit_and_loss_analysis import (
+	FPR_USERS,
 	execute,
+	resolve_fpr_user_filter,
 )
 
 
@@ -172,3 +174,106 @@ class TestProfitAndLossAnalysis(ERPNextTestSuite, AccountsTestMixin):
 		for key in expected.keys():
 			with self.subTest(key=key):
 				self.assertEqual(expected.get(key), actual.get(key))
+
+	def test_fpr_user_filter_scopes_report(self):
+		"""fpr_user filter restricts every data source to that user's invoices."""
+		# one invoice attributed to each FPR user via custom_sales_user
+		si_a = self.create_sales_invoice(qty=1, rate=150)
+		si_a.db_set("custom_sales_user", "monirhossaintnm@gmail.com")
+		si_b = self.create_sales_invoice(qty=1, rate=250)
+		si_b.db_set("custom_sales_user", "ashekrabbani3065@gmail.com")
+
+		income_account = frappe.db.get_value("Company", self.company, "default_income_account")
+		income_row = lambda result: [x for x in result[1] if x.get("account") == income_account]
+
+		filters = self.get_report_filters()
+		filters.update(fpr_user="monirhossaintnm@gmail.com")
+		result = execute(filters)
+		self.assertEqual(len(income_row(result)), 1)
+		self.assertEqual(income_row(result)[0]["total"], 150)
+
+		# custom_sales_user attribution for the second user
+		filters.update(fpr_user="ashekrabbani3065@gmail.com")
+		result = execute(filters)
+		self.assertEqual(len(income_row(result)), 1)
+		self.assertEqual(income_row(result)[0]["total"], 250)
+
+		# a user with no invoices shows zero income, not an error
+		filters.update(fpr_user="khademul.sunshinepowerltd@gmail.com")
+		result = execute(filters)
+		self.assertEqual(len(income_row(result)), 1)
+		self.assertEqual(income_row(result)[0]["total"], 0)
+
+	def test_fpr_user_forced_for_fpr_session_user(self):
+		"""A logged-in FPR user is always scoped to their own base, even if the
+		client-supplied filter names another user."""
+		si_a = self.create_sales_invoice(qty=1, rate=150)
+		si_a.db_set("custom_sales_user", "monirhossaintnm@gmail.com")
+		si_b = self.create_sales_invoice(qty=1, rate=250)
+		si_b.db_set("custom_sales_user", "ashekrabbani3065@gmail.com")
+
+		income_account = frappe.db.get_value("Company", self.company, "default_income_account")
+		income_row = lambda result: [x for x in result[1] if x.get("account") == income_account]
+
+		frappe.set_user("monirhossaintnm@gmail.com")
+		try:
+			filters = self.get_report_filters()
+			filters.update(fpr_user="ashekrabbani3065@gmail.com")  # tampered value
+			result = execute(filters)
+			self.assertEqual(income_row(result)[0]["total"], 150)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_fpr_user_filter_stripped_for_other_users(self):
+		"""Non-system, non-FPR users must always see the full company report;
+		the client-supplied fpr_user value is stripped server-side."""
+		si_a = self.create_sales_invoice(qty=1, rate=150)
+		si_a.db_set("custom_sales_user", "monirhossaintnm@gmail.com")
+		si_b = self.create_sales_invoice(qty=1, rate=250)
+		si_b.db_set("custom_sales_user", "ashekrabbani3065@gmail.com")
+
+		income_account = frappe.db.get_value("Company", self.company, "default_income_account")
+		income_row = lambda result: [x for x in result[1] if x.get("account") == income_account]
+
+		frappe.set_user("salesman@example.com")
+		try:
+			filters = self.get_report_filters()
+			filters.update(fpr_user="monirhossaintnm@gmail.com")
+			result = execute(filters)
+			# stripped -> full company view includes both invoices
+			self.assertEqual(income_row(result)[0]["total"], 400)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_resolve_fpr_user_filter(self):
+		"""Filter resolution matrix: FPR forces own, system keeps, other strips."""
+		frappe.set_user("Administrator")
+		try:
+			frappe.session.user = "monirhossaintnm@gmail.com"
+			filters = resolve_fpr_user_filter(frappe._dict(fpr_user="ashekrabbani3065@gmail.com"))
+			self.assertEqual(filters.get("fpr_user"), "monirhossaintnm@gmail.com")
+
+			frappe.session.user = "Administrator"
+			filters = resolve_fpr_user_filter(frappe._dict(fpr_user="monirhossaintnm@gmail.com"))
+			self.assertEqual(filters.get("fpr_user"), "monirhossaintnm@gmail.com")
+			filters = resolve_fpr_user_filter(frappe._dict())
+			self.assertIsNone(filters.get("fpr_user"))
+
+			frappe.session.user = "salesman@example.com"
+			filters = resolve_fpr_user_filter(frappe._dict(fpr_user="monirhossaintnm@gmail.com"))
+			self.assertIsNone(filters.get("fpr_user"))
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_fpr_users_hardcoded(self):
+		"""The three FPR users must stay in sync with the client requirement."""
+		self.assertEqual(
+			FPR_USERS,
+			frozenset(
+				{
+					"ashekrabbani3065@gmail.com",
+					"monirhossaintnm@gmail.com",
+					"khademul.sunshinepowerltd@gmail.com",
+				}
+			),
+		)

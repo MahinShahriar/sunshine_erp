@@ -3,6 +3,22 @@
 
 const PL_REPORT_NAME = "Profit and Loss Analysis";
 
+// The three FPR users are hard-coded (no dedicated role exists). They may only
+// ever see their own base in this report.
+const FPR_USERS = [
+	"ashekrabbani3065@gmail.com",
+	"monirhossaintnm@gmail.com",
+	"khademul.sunshinepowerltd@gmail.com",
+];
+
+const IS_FPR_USER = FPR_USERS.includes(frappe.session.user);
+
+// System users (System Manager / System Admin / Administrator) may pick any FPR
+// user or leave the filter empty for the full company data.
+const IS_SYSTEM_USER =
+	frappe.session.user === "Administrator" ||
+	frappe.user.has_role(["System Manager", "System Admin"]);
+
 frappe.query_reports[PL_REPORT_NAME] = $.extend({}, erpnext.financial_statements);
 
 erpnext.utils.add_dimensions(PL_REPORT_NAME, 10);
@@ -44,6 +60,14 @@ frappe.query_reports[PL_REPORT_NAME]["filters"].push(
 		fieldtype: "Currency",
 		default: 0,
 		description: __("Total transport bill for the period. Deducted in Net Profit (Total column)."),
+	},
+	{
+		fieldname: "fpr_user",
+		label: __("FPR User"),
+		fieldtype: "Select",
+		options: ["", ...FPR_USERS],
+		default: "",
+		description: __("Restrict the report to one FPR user's base. Empty = all data."),
 	}
 );
 
@@ -51,8 +75,9 @@ frappe.query_reports[PL_REPORT_NAME]["export_hidden_cols"] = true;
 
 // The base `erpnext.financial_statements.onload` builds the "Financial Statements"
 // dropdown and points "Profit and Loss" at ERPNext's default "Profit and Loss
-// Statement" report. Keep the dropdown, but rebind that item to open THIS report
-// (Profit and Loss Analysis) so the button doesn't jump to the default report.
+// Statement" report. Keep the dropdown (except for FPR users, who must not leave
+// this report), but rebind that item to open THIS report (Profit and Loss
+// Analysis) so the button doesn't jump to the default report.
 (function () {
 	const original_onload = erpnext.financial_statements.onload;
 
@@ -60,6 +85,16 @@ frappe.query_reports[PL_REPORT_NAME]["export_hidden_cols"] = true;
 		original_onload.call(this, report);
 
 		if (!report.page) return;
+
+		// FPR users stay inside this report: hide the "Financial Statements" dropdown.
+		if (IS_FPR_USER) {
+			report.page.wrapper.find(".custom-btn-group").each(function () {
+				let $label = $(this).find(".custom-btn-group-label");
+				if ($label.length && $label.text().trim() === __("Financial Statements")) {
+					$(this).hide();
+				}
+			});
+		}
 
 		report.page.wrapper.find(".menu-item-label").each(function () {
 			if ($(this).text().trim() !== "Profit and Loss") return;
@@ -84,5 +119,14 @@ frappe.query_reports[PL_REPORT_NAME]["export_hidden_cols"] = true;
 				});
 			});
 		});
+
+		// FPR users: force their own user and hide the control (server also enforces).
+		// Non-system users: hide the control entirely.
+		if (IS_FPR_USER) {
+			frappe.query_report.set_filter_value("fpr_user", frappe.session.user);
+			frappe.query_report.toggle_filter_display("fpr_user", true);
+		} else if (!IS_SYSTEM_USER) {
+			frappe.query_report.toggle_filter_display("fpr_user", true);
+		}
 	};
 })();

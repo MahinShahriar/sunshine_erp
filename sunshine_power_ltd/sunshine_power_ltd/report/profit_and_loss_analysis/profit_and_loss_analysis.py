@@ -27,10 +27,106 @@ from erpnext.accounts.report.financial_statements import (
 	prepare_data,
 )
 
+# The three FPR users are hard-coded (no dedicated role exists). They can only
+# ever see their own base in this report — enforced on the server side.
+FPR_USERS = frozenset(
+	{
+		"ashekrabbani3065@gmail.com",
+		"monirhossaintnm@gmail.com",
+		"khademul.sunshinepowerltd@gmail.com",
+	}
+)
+
+SYSTEM_USER_ROLES = frozenset({"System Manager", "System Admin"})
+
+
+def is_system_user(user: str | None = None) -> bool:
+	"""System users (System Manager / System Admin / Administrator) may view the
+	report for any FPR user, or leave the filter empty for the full company data."""
+	if not user:
+		user = frappe.session.user
+	if user == "Administrator":
+		return True
+	return bool(SYSTEM_USER_ROLES.intersection(frappe.get_roles(user)))
+
+
+def resolve_fpr_user_filter(filters):
+	"""Server-side enforcement of the `fpr_user` filter.
+
+	- FPR session user: filter forced to their own user (cannot pick another).
+	- Any other non-system user: client-supplied value stripped (no per-user views).
+	- System user: value kept as-is; empty = full report (current behaviour).
+	"""
+	if filters is None:
+		filters = frappe._dict()
+
+	session_user = frappe.session.user
+	if session_user in FPR_USERS:
+		filters["fpr_user"] = session_user
+	elif not is_system_user(session_user):
+		filters["fpr_user"] = None
+
+	return filters
+
+
+def get_fpr_sales_invoice_names(period_list, company, fpr_user):
+	"""Names of submitted Sales Invoices belonging to `fpr_user` within the period range.
+
+	Attribution: `custom_sales_user = fpr_user` OR `owner` (creator) = `fpr_user` —
+	the latter covers invoices created before the field existed."""
+	year_start_date = period_list[0].year_start_date
+	year_end_date = period_list[-1].year_end_date
+
+	return [
+		row[0]
+		for row in frappe.db.sql(
+			"""
+			SELECT name
+			FROM `tabSales Invoice`
+			WHERE docstatus = 1
+			  AND company = %s
+			  AND posting_date >= %s
+			  AND posting_date <= %s
+			  AND (custom_sales_user = %s OR owner = %s)
+			""",
+			(company, year_start_date, year_end_date, fpr_user, fpr_user),
+		)
+	]
+
+
+def get_fpr_payment_entry_names(period_list, company, fpr_user):
+	"""Names of submitted Payment Entries belonging to `fpr_user` within the period range.
+
+	A Payment Entry belongs to an FPR user when its party Customer is assigned to
+	them (`Customer.custom_assigned_for = fpr_user`) — same pattern as Dealer Ledger."""
+	year_start_date = period_list[0].year_start_date
+	year_end_date = period_list[-1].year_end_date
+
+	return [
+		row[0]
+		for row in frappe.db.sql(
+			"""
+			SELECT pe.name
+			FROM `tabPayment Entry` pe
+			JOIN `tabCustomer` c ON c.name = pe.party
+			WHERE pe.docstatus = 1
+			  AND pe.company = %s
+			  AND pe.posting_date >= %s
+			  AND pe.posting_date <= %s
+			  AND pe.party_type = 'Customer'
+			  AND c.custom_assigned_for = %s
+			""",
+			(company, year_start_date, year_end_date, fpr_user),
+		)
+	]
+
 
 def execute(filters=None):
 	if filters and filters.report_template:
 		return FinancialReportEngine().execute(filters)
+
+	filters = resolve_fpr_user_filter(filters)
+	fpr_user = filters.get("fpr_user")
 
 	period_list = get_period_list(
 		filters.from_fiscal_year,
@@ -42,25 +138,35 @@ def execute(filters=None):
 		company=filters.company,
 	)
 
-	income = get_data(
-		filters.company,
-		"Income",
-		"Credit",
-		period_list,
-		filters=filters,
-		accumulated_values=filters.accumulated_values,
-		ignore_closing_entries=True,
-	)
+	if fpr_user:
+		# FPR-scoped view: only GL entries posted by this user's Sales Invoices and
+		# Payment Entries drive the Income / Expense sections.
+		income = _get_data_fpr_user(
+			filters.company, "Income", "Credit", period_list, filters, fpr_user
+		)
+		expense = _get_data_fpr_user(
+			filters.company, "Expense", "Debit", period_list, filters, fpr_user
+		)
+	else:
+		income = get_data(
+			filters.company,
+			"Income",
+			"Credit",
+			period_list,
+			filters=filters,
+			accumulated_values=filters.accumulated_values,
+			ignore_closing_entries=True,
+		)
 
-	expense = get_data(
-		filters.company,
-		"Expense",
-		"Debit",
-		period_list,
-		filters=filters,
-		accumulated_values=filters.accumulated_values,
-		ignore_closing_entries=True,
-	)
+		expense = get_data(
+			filters.company,
+			"Expense",
+			"Debit",
+			period_list,
+			filters=filters,
+			accumulated_values=filters.accumulated_values,
+			ignore_closing_entries=True,
+		)
 
 	company_currency = filters.presentation_currency or frappe.get_cached_value(
 		"Company", filters.company, "default_currency"
@@ -70,7 +176,7 @@ def execute(filters=None):
 	# Sales Invoice itself, not in the GL. Add the purchase price as "Cost of Goods
 	# Sold" into the Expense section so that Profit accounts for it.
 	purchase_by_period, commission_by_period = get_purchase_and_commission_by_period(
-		period_list, filters.company, filters.accumulated_values
+		period_list, filters.company, filters.accumulated_values, fpr_user=fpr_user
 	)
 
 	# The GL already contains the purchase cost (COGS booked by the SI at valuation
@@ -237,14 +343,26 @@ def get_net_profit_loss(income, expense, period_list, company, currency=None, co
 		return net_profit_loss
 
 
-def get_purchase_and_commission_by_period(period_list, company, accumulated_values=False):
+def get_purchase_and_commission_by_period(
+	period_list, company, accumulated_values=False, fpr_user=None
+):
 	"""Purchase price (qty * custom_purchase_price) and commission are captured per
-	Sales Invoice Item. Return {period.key: amount} for both, bucketed by posting date."""
+	Sales Invoice Item. Return {period.key: amount} for both, bucketed by posting date.
+
+	When `fpr_user` is set, only that user's invoices (`custom_sales_user` or owner)
+	are considered."""
 	year_start_date = period_list[0].year_start_date
 	year_end_date = period_list[-1].year_end_date
 
+	if fpr_user:
+		fpr_condition = "AND (si.custom_sales_user = %s OR si.owner = %s)"
+		params = (company, year_start_date, year_end_date, fpr_user, fpr_user)
+	else:
+		fpr_condition = ""
+		params = (company, year_start_date, year_end_date)
+
 	rows = frappe.db.sql(
-		"""
+		f"""
 		SELECT si.posting_date,
 		       COALESCE(SUM(sii.qty * COALESCE(sii.custom_purchase_price, 0)), 0) AS purchase_total,
 		       COALESCE(SUM(COALESCE(sii.custom_commission_amount, 0)), 0) AS commission_total
@@ -254,9 +372,10 @@ def get_purchase_and_commission_by_period(period_list, company, accumulated_valu
 		  AND si.company = %s
 		  AND si.posting_date >= %s
 		  AND si.posting_date <= %s
+		  {fpr_condition}
 		GROUP BY si.posting_date
 		""",
-		(company, year_start_date, year_end_date),
+		params,
 		as_dict=True,
 	)
 
@@ -538,6 +657,9 @@ def execute_snapshot_report(filters):
 			_("Profit and Loss Analysis requires {0} to be synced to DuckDB").format(frappe.bold("GL Entry"))
 		)
 
+	filters = resolve_fpr_user_filter(filters)
+	fpr_user = filters.get("fpr_user")
+
 	period_list = get_period_list(
 		filters.from_fiscal_year,
 		filters.to_fiscal_year,
@@ -548,8 +670,8 @@ def execute_snapshot_report(filters):
 		company=filters.company,
 	)
 
-	income = _get_data_duckdb(conn, filters, "Income", "Credit", period_list)
-	expense = _get_data_duckdb(conn, filters, "Expense", "Debit", period_list)
+	income = _get_data_duckdb(conn, filters, "Income", "Credit", period_list, fpr_user=fpr_user)
+	expense = _get_data_duckdb(conn, filters, "Expense", "Debit", period_list, fpr_user=fpr_user)
 
 	company_currency = filters.presentation_currency or frappe.get_cached_value(
 		"Company", filters.company, "default_currency"
@@ -558,7 +680,7 @@ def execute_snapshot_report(filters):
 	# same customization as execute(): purchase price -> COGS, commission + transport
 	# deducted from profit to arrive at Net Profit
 	purchase_by_period, commission_by_period = get_purchase_and_commission_by_period(
-		period_list, filters.company, filters.accumulated_values
+		period_list, filters.company, filters.accumulated_values, fpr_user=fpr_user
 	)
 
 	expense = exclude_stock_expense_accounts(expense, filters.company)
@@ -628,7 +750,7 @@ def execute_snapshot_report(filters):
 	return columns, data, None, chart, report_summary, primitive_summary
 
 
-def _get_data_duckdb(conn, filters, root_type, balance_must_be, period_list):
+def _get_data_duckdb(conn, filters, root_type, balance_must_be, period_list, fpr_user=None):
 	accounts = get_accounts(filters.company, root_type)
 	if not accounts:
 		return None
@@ -637,7 +759,7 @@ def _get_data_duckdb(conn, filters, root_type, balance_must_be, period_list):
 	company_currency = get_appropriate_currency(filters.company, filters)
 
 	gl_entries_by_account = {}
-	_load_gl_entries_duckdb(conn, filters, period_list, accounts, gl_entries_by_account)
+	_load_gl_entries_duckdb(conn, filters, period_list, accounts, gl_entries_by_account, fpr_user=fpr_user)
 
 	calculate_values(
 		accounts_by_name,
@@ -663,7 +785,7 @@ def _get_data_duckdb(conn, filters, root_type, balance_must_be, period_list):
 	return out
 
 
-def _load_gl_entries_duckdb(conn, filters, period_list, accounts, gl_entries_by_account):
+def _load_gl_entries_duckdb(conn, filters, period_list, accounts, gl_entries_by_account, fpr_user=None):
 	from erpnext.accounts.report.trial_balance.trial_balance import (
 		_extra_gl_conditions,
 		_fetch_gl_rows_duckdb,
@@ -687,11 +809,149 @@ def _load_gl_entries_duckdb(conn, filters, period_list, accounts, gl_entries_by_
 	base_conds.extend(extra_cond)
 	base_params.extend(extra_params)
 
+	voucher_conds, voucher_params = [], []
+	if fpr_user:
+		si_names = get_fpr_sales_invoice_names(period_list, company, fpr_user)
+		pe_names = get_fpr_payment_entry_names(period_list, company, fpr_user)
+		if si_names:
+			si_placeholders = ", ".join(["?"] * len(si_names))
+			voucher_conds.append(
+				f"(voucher_type = 'Sales Invoice' AND voucher_no IN ({si_placeholders}))"
+			)
+			voucher_params.extend(si_names)
+		if pe_names:
+			pe_placeholders = ", ".join(["?"] * len(pe_names))
+			voucher_conds.append(
+				f"(voucher_type = 'Payment Entry' AND voucher_no IN ({pe_placeholders}))"
+			)
+			voucher_params.extend(pe_names)
+
 	for period in period_list:
 		period_conds = [*base_conds, "posting_date >= ?", "posting_date <= ?"]
 		period_params = [*base_params, period.from_date, period.to_date]
 
+		if voucher_conds:
+			voucher_cond = "(" + " OR ".join(voucher_conds) + ")"
+			period_conds.insert(-2, voucher_cond)
+			period_params[-2:-2] = voucher_params
+
 		period_entries = _fetch_gl_rows_duckdb(conn, period_conds, period_params)
+		if filters.get("presentation_currency"):
+			convert_to_presentation_currency(period_entries, get_currency(filters))
+		for entry in period_entries:
+			entry.posting_date = period.to_date
+			gl_entries_by_account.setdefault(entry.account, []).append(entry)
+
+
+def _get_data_fpr_user(company, root_type, balance_must_be, period_list, filters, fpr_user):
+	"""Voucher-restricted variant of erpnext `get_data`: only GL entries posted by
+	the FPR user's Sales Invoices and Payment Entries are included, so every report
+	section (Income, Expense, Bank Charges) is scoped to that user.
+
+	Result shape matches `get_data` / `_get_data_duckdb` so the shared pipeline
+	(`calculate_values`, `accumulate_values_into_parents`, `prepare_data`,
+	`filter_out_zero_value_rows`, `add_total_row`) works unchanged."""
+	accounts = get_accounts(company, root_type)
+	if not accounts:
+		return None
+
+	accounts, accounts_by_name, parent_children_map = filter_accounts(accounts)
+	company_currency = get_appropriate_currency(company, filters)
+
+	gl_entries_by_account = {}
+	_load_fpr_gl_entries(filters, period_list, accounts, gl_entries_by_account, fpr_user)
+
+	calculate_values(
+		accounts_by_name,
+		gl_entries_by_account,
+		period_list,
+		filters.accumulated_values,
+		False,
+	)
+	accumulate_values_into_parents(accounts, accounts_by_name, period_list)
+
+	out = prepare_data(
+		accounts,
+		balance_must_be,
+		period_list,
+		company_currency,
+		accumulated_values=filters.accumulated_values,
+	)
+	out = filter_out_zero_value_rows(out, parent_children_map, filters.show_zero_values)
+
+	if out:
+		add_total_row(out, root_type, balance_must_be, period_list, company_currency)
+
+	return out
+
+
+def _load_fpr_gl_entries(filters, period_list, accounts, gl_entries_by_account, fpr_user):
+	"""Fetch GL entries (MySQL) restricted to the FPR user's vouchers, bucketed by
+	period — mirror of `_load_gl_entries_duckdb` for the FPR-scoped view."""
+	from erpnext.accounts.report.trial_balance.trial_balance import _extra_gl_conditions
+	from erpnext.accounts.report.utils import convert_to_presentation_currency, get_currency
+
+	company = filters.company
+	leaf_accounts = [acc.name for acc in accounts if not acc.is_group]
+	if not leaf_accounts:
+		return
+
+	si_names = get_fpr_sales_invoice_names(period_list, company, fpr_user)
+	pe_names = get_fpr_payment_entry_names(period_list, company, fpr_user)
+	if not si_names and not pe_names:
+		return
+
+	extra_cond, extra_params = _extra_gl_conditions(filters)
+	account_placeholders = ", ".join(["%s"] * len(leaf_accounts))
+	base_conds = [
+		"company = %s",
+		"is_cancelled = 0",
+		f"account IN ({account_placeholders})",
+		"voucher_type != 'Period Closing Voucher'",
+	]
+	base_params = [company, *leaf_accounts]
+	base_conds.extend(extra_cond)
+	base_params.extend(extra_params)
+
+	voucher_conds, voucher_params = [], []
+	if si_names:
+		si_placeholders = ", ".join(["%s"] * len(si_names))
+		voucher_conds.append(
+			f"(voucher_type = 'Sales Invoice' AND voucher_no IN ({si_placeholders}))"
+		)
+		voucher_params.extend(si_names)
+	if pe_names:
+		pe_placeholders = ", ".join(["%s"] * len(pe_names))
+		voucher_conds.append(
+			f"(voucher_type = 'Payment Entry' AND voucher_no IN ({pe_placeholders}))"
+		)
+		voucher_params.extend(pe_names)
+	voucher_cond = "(" + " OR ".join(voucher_conds) + ")"
+
+	for period in period_list:
+		period_conds = [
+			*base_conds,
+			voucher_cond,
+			"posting_date >= %s",
+			"posting_date <= %s",
+		]
+		period_params = [*base_params, *voucher_params, period.from_date, period.to_date]
+
+		period_entries = frappe.db.sql(
+			f"""
+			SELECT account,
+			       SUM(debit) AS debit,
+			       SUM(credit) AS credit,
+			       SUM(debit_in_account_currency) AS debit_in_account_currency,
+			       SUM(credit_in_account_currency) AS credit_in_account_currency,
+			       account_currency
+			FROM `tabGL Entry`
+			WHERE {" AND ".join(period_conds)}
+			GROUP BY account, account_currency
+			""",
+			period_params,
+			as_dict=True,
+		)
 		if filters.get("presentation_currency"):
 			convert_to_presentation_currency(period_entries, get_currency(filters))
 		for entry in period_entries:
